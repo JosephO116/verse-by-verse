@@ -275,6 +275,16 @@ details.guide{width:100%;max-width:520px;text-align:left;background:var(--paper)
 details.guide summary{font-family:var(--font-display);font-weight:800;font-size:17px;cursor:pointer}
 details.guide ul{margin:8px 0 0;padding-left:20px;font-size:14px;line-height:1.5}
 details.guide li{margin-bottom:6px}
+/* focus range */
+.dot{touch-action:manipulation}
+.dot.focus{background:var(--sun-soft);border-color:var(--sun)}
+.dot.focus.done{background:var(--green);border-color:var(--sun);box-shadow:0 0 0 3px var(--sun)}
+.dot.focus.current{border-color:var(--pink)}
+.dot.pending{border-color:var(--sun);background:var(--sun);animation:pulse 1s ease-in-out infinite}
+@keyframes pulse{50%{box-shadow:0 0 0 6px var(--sun-soft)}}
+.focusbar{display:flex;align-items:center;justify-content:center;gap:10px;flex-wrap:wrap;font-size:14px;font-weight:800;text-align:center}
+.focusbar .fb{background:var(--sun-soft);border:2px solid var(--sun);border-radius:999px;padding:4px 12px}
+.focusbar .tip{color:var(--muted);font-weight:700;font-size:13px}
 </style>
 </head>
 <body>
@@ -329,6 +339,7 @@ details.guide li{margin-bottom:6px}
   <section id="view-mem" class="wrap" hidden>
     <div class="topbar"><button class="back" id="m-back">‹ Revelation 19</button><span class="count" id="m-count"></span></div>
     <nav class="trail" id="chips" aria-label="Verses"></nav>
+    <div class="focusbar" id="focusbar"></div>
 
     <div class="panel" id="niv-panel" hidden>
       <div class="stage-title" id="niv-panel-title">Loading verses…</div>
@@ -465,9 +476,10 @@ function renderRef(){
 function renderChips(vs){
   $('#chips').innerHTML = vs.map((v, i) => {
     const p = PROG[v.n] || {};
-    return `<button class="dot ${p.done?'done':''} ${i===S.idx?'current':''}" data-i="${i}" aria-label="Verse ${v.n}${p.reps?`, written ${p.reps} times`:''}">${v.n}${(p.reps||0)>=3?'<span class="star">★</span>':''}</button>`;
+    const f = S.focus, inF = f && v.n >= f.a && v.n <= f.b;
+    return `<button class="dot ${p.done?'done':''} ${i===S.idx?'current':''} ${inF?'focus':''} ${FOCUS_PENDING === v.n?'pending':''}" data-i="${i}" aria-label="Verse ${v.n}${p.reps?`, written ${p.reps} times`:''}">${v.n}${(p.reps||0)>=3?'<span class="star">★</span>':''}</button>`;
   }).join('');
-  renderStats(vs);
+  renderStats(vs); renderFocusBar();
 }
 function renderStats(){}
 
@@ -502,14 +514,38 @@ function tick(){
 }
 function cheer(n){ say(pick(CHEERS)); hop(); burst(n || 60); }
 
+/* Focus range: double-tap a verse to start, then tap the last verse */
+let FOCUS_PENDING = null, lastTap = { i: -1, t: 0 };
+function renderFocusBar(){
+  const bar = $('#focusbar'), f = S.focus; if (!bar) return;
+  if (FOCUS_PENDING != null) bar.innerHTML = `<span class="fb">🎯 Focus starts at ${S.ch}:${FOCUS_PENDING}. Now tap the last verse.</span><button class="tagbtn" id="fb-cancel">Cancel</button>`;
+  else if (f) bar.innerHTML = `<span class="fb">🎯 Focus: ${S.ch}:${f.a}–${f.b}</span><button class="tagbtn" id="fb-clear">✕ Clear</button>`;
+  else bar.innerHTML = `<span class="tip">Tip: double-tap a verse, then tap another, to focus on just those verses.</span>`;
+  const c = $('#fb-cancel'); if (c) c.onclick = () => { FOCUS_PENDING = null; renderChips(VS); };
+  const x = $('#fb-clear'); if (x) x.onclick = () => { S.focus = null; saveState(); renderChips(VS); renderStage(); say('Focus cleared. All verses again!'); };
+}
 $('#chips').addEventListener('click', e => {
   const b = e.target.closest('.dot'); if (!b) return;
-  S.idx = +b.dataset.i; S.step = 0; saveState(); render();
+  const i = +b.dataset.i, n = VS[i].n, now = Date.now();
+  if (FOCUS_PENDING != null){
+    const a = Math.min(FOCUS_PENDING, n), z = Math.max(FOCUS_PENDING, n);
+    FOCUS_PENDING = null; S.focus = { a, b: z }; drillScope = a === z ? 'verse' : drillScope;
+    S.idx = VS.findIndex(x => x.n === a); S.step = 0; saveState(); render();
+    say(a === z ? `Focus on verse ${a}.` : `Focus on verses ${a}–${z}. Let's go!`); hop(); lastTap = { i: -1, t: 0 }; return;
+  }
+  if (lastTap.i === i && now - lastTap.t < 450){
+    FOCUS_PENDING = n; lastTap = { i: -1, t: 0 }; renderChips(VS); say('Now tap the last verse of your focus.'); return;
+  }
+  lastTap = { i, t: now };
+  if (i === S.idx) return;
+  S.idx = i; S.step = 0; saveState(); render();
 });
 
 /* ---------- Picker ---------- */
 function fillSelect(sel, items, val){ sel.innerHTML = items.map(x => `<option value="${esc(String(x))}">${esc(String(x))}</option>`).join(''); if (val != null) sel.value = val; }
 function setPassage(book, ch, from, to, idx){
+  if (S.book !== book || S.ch !== ch) S.focus = null;
+  FOCUS_PENDING = null;
   Object.assign(S, { book, ch, from, to, idx, step: 0 }); saveState(); PROG = store.get(progKey(), {}); render();
 }
 
@@ -583,12 +619,13 @@ function stageRead(v, el){
 
 /* Shared range switch: this verse, or from the first verse up to this one */
 let drillScope = 'verse';
-function scopeTargets(v){ return drillScope === 'all' && S.idx > 0 ? VS.slice(0, S.idx + 1) : [v]; }
+function scopeStart(v){ const f = S.focus; return f && v.n > f.a && v.n <= f.b ? f.a : VS[0].n; }
+function scopeTargets(v){ const a = scopeStart(v); return drillScope === 'all' && v.n > a ? VS.filter(x => x.n >= a && x.n <= v.n) : [v]; }
 function scopeLabel(v){ const t = scopeTargets(v); return t.length > 1 ? `verses ${t[0].n}–${v.n}` : `verse ${v.n}`; }
 function scopeSwitch(v, el, fn){
-  if (S.idx === 0) return '';
+  if (VS[S.idx].n <= scopeStart(v)) return '';
   setTimeout(() => { const sc = el.querySelector('.scope-seg'); if (sc) sc.onclick = e => { const b = e.target.closest('button'); if (!b || b.dataset.s === drillScope) return; drillScope = b.dataset.s; fn(v, el); }; }, 0);
-  return `<div class="seg scope-seg"><button data-s="verse" aria-pressed="${drillScope==='verse'}">This verse</button><button data-s="all" aria-pressed="${drillScope==='all'}">${VS[0].n}–${v.n}</button></div>`;
+  return `<div class="seg scope-seg"><button data-s="verse" aria-pressed="${drillScope==='verse'}">This verse</button><button data-s="all" aria-pressed="${drillScope==='all'}">${scopeStart(v)}–${v.n}</button></div>`;
 }
 
 /* Easy / Hard per step, remembered on this device */
@@ -751,8 +788,10 @@ function stageWrite(v, el){
       <div class="verse diff" style="font-size:18px;line-height:1.8">${ref.map((w,i)=>`<span class="${hit[i]?'ok':'miss'}">${esc(w)}</span>`).join(' ')}</div>
       <div class="toast ${pass?'good':'bad'}">${pass ? 'Well done. Write it again to fix it in memory, or move on.' : 'Not quite. Read the red words, then try again.'}</div>
       <div class="row end"><button class="btn quiet" id="w-again">Write again</button>
-      ${pass && S.idx < VS.length - 1 ? `<button class="btn go" id="w-nextv">Next verse →</button>` : ''}
-      ${pass && S.idx === VS.length - 1 ? `<span class="hint">That's the whole passage. Try writing ${VS[0].n}–${v.n} together.</span>` : ''}</div>`;
+      ${pass && S.idx < VS.length - 1 && !(S.focus && v.n === S.focus.b) ? `<button class="btn go" id="w-nextv">Next verse →</button>` : ''}
+      ${pass && S.focus && v.n === S.focus.b && S.focus.a < v.n ? `<span class="hint">🎯 Focus done! Pick “${S.focus.a}–${v.n}” above to write them all together.</span>` : ''}
+      ${pass && S.focus && v.n === S.focus.b && S.focus.a === v.n && S.idx < VS.length - 1 ? `<button class="btn go" id="w-nextv">Next verse →</button>` : ''}
+      ${pass && S.idx === VS.length - 1 && !(S.focus && v.n === S.focus.b) ? `<span class="hint">That's the whole passage. Try writing ${VS[0].n}–${v.n} together.</span>` : ''}</div>`;
     const rp = (PROG[v.n] || {}).reps; $('#w-reps').textContent = rp ? `Written correctly ${rp}×` : '';
     $('#w-again').onclick = () => { $('#w-in').value = ''; $('#w-out').innerHTML = ''; $('#w-in').focus(); };
     const nv = $('#w-nextv'); if (nv) nv.onclick = () => { S.idx++; S.step = 0; saveState(); renderChips(VS); renderStage(); window.scrollTo({ top: 0, behavior: 'smooth' }); };
